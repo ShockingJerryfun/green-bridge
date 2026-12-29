@@ -9,3 +9,13 @@ local.config.json
 *.sqlite3
 *.db
 *.log
+*.api.json
+/blue.json
+/green.json
+/scripts/blue.json
+/scripts/green.json
+/.green-bridge/
+/.venv/
+/dist/
+*.zip
+.DS_Store

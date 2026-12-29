@@ -1,334 +1,135 @@
-# 接入、认证与首次测试
+# 安装与验证
 
-本指南以绿区 Windows、GitHub HTTPS 为例，蓝区分别提供 macOS/Linux 和 Windows 命令。先搭建直接命令通道，再做一次不读取业务数据的往返。两侧需要 Git、Python 3.8+ 和访问同一个 Git 项目的网络；Windows 使用 PowerShell 5.1 或更高版本。直接命令不需要 CodeAgent。
+两端使用同一份 Green Bridge 源码或发行包。下列命令均在项目根目录运行。蓝区通过本地 MCP 服务提交任务，绿区运行 Windows 接收服务。
 
-## 1. 准备私有 Git 项目
+## 环境准备
 
-在 GitHub 创建用于传输的私有项目，勾选初始化 README，使默认分支有首个提交。已有项目也可使用，但必须先确认派单和原始输出允许放在其中，并检查本指南的两个分支不存在；不要覆盖已有分支。项目创建入口和权限设置可参考 [GitHub 创建仓库说明](https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-new-repository)。
+| 项目 | 蓝区 | 绿区 |
+| --- | --- | --- |
+| 操作系统 | macOS、Linux 或 Windows | Windows |
+| 运行环境 | Git、Python 3.10+、支持本地 stdio 服务的 MCP 客户端 | Git、Python 3.10+、PowerShell 5.1+ |
+| 网络 | GitHub HTTPS 和 GitHub API | GitHub HTTPS 和 GitHub API |
+| 本地数据 | `~/.green-bridge/blue/` | `%USERPROFILE%\.green-bridge\green\` |
 
-复制项目页面“Code”里的 HTTPS 克隆链接，格式为 `https://github.com/<用户名>/<仓库名>.git`。下文的 `<Git项目链接>` 指这个地址；不要在链接中放令牌。如果请 AI 协助部署，把这个链接和两侧操作系统告诉它即可。实际项目地址、本机用户名和工作目录按组织要求处理。
+### 仓库与权限
 
-任务分支的写入者能触发绿区服务账户执行命令；结果分支的读取者能看到原始输出。两侧都需要读取项目，蓝区要写任务分支，绿区要写结果分支；首次创建分支还需相应写权限。
+新建一个专用的 **GitHub 私有仓库**，勾选添加 README。源码仓库和通信仓库分别管理。下文的 `OWNER/REPO` 统一替换为通信仓库的所有者和名称，大小写与 GitHub 一致。初始化两端期间保持默认分支不变。
 
-## 2. 为两侧准备 GitHub 凭据
+两端分别用运行服务的账户配置 [Git 凭据助手](https://docs.github.com/en/get-started/git-basics/caching-your-github-credentials-in-git)。使用[细粒度访问令牌](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)时，仅选择通信仓库，授予 Contents 读写权限。凭据仅在对应设备的 Git 登录提示中输入。后台运行需要凭据助手能在无交互模式下提供凭据。
 
-GitHub 网页已登录不代表本机 Git 已认证。蓝区和绿区分别在自己的设备上设置凭据；绿区必须在运行计划任务的 **Windows 登录账户**下完成。可以同一账号为两台设备分别创建令牌，或者使用分别具有项目权限的账号。
+发送端写任务分支，接收端写结果分支。两侧均需读取权限。仓库维护者负责配置成员和分支权限，并确定允许执行的命令和传输的内容。标准输出、标准错误和任务参数按原文保存。
 
-推荐为每台设备创建一枚 [GitHub 细粒度个人访问令牌](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens)：
+## 蓝区配置
 
-1. GitHub 头像 → **Settings** → **Developer settings** → **Personal access tokens** → **Fine-grained tokens** → **Generate new token**。
-2. 选择项目所属的 **Resource owner**，在 **Repository access** 选择 **Only select repositories**，只选择刚准备的私有项目。
-3. 在 **Repository permissions** 中将 **Contents** 设置为 **Read and write**，Metadata 保持 GitHub 要求的只读；设置到期时间并生成。组织项目可能需要管理员批准。
-4. 令牌仅在生成时显示一次。只在对应设备的 Git 凭据提示中输入，作为密码使用；不要发到聊天、写入 URL、命令、配置文件或项目。两台设备分别保存各自令牌。
-
-先在两侧终端检查 `git --version`、`python3 --version` 或 `python --version`，并运行 `git config --show-origin --get-all credential.helper`。macOS 可使用 `osxkeychain`，Windows 的 Git for Windows 通常包含 Git Credential Manager（GCM）；没有可用助手时先按 [GitHub 凭据缓存说明](https://docs.github.com/en/get-started/git-basics/caching-your-github-credentials-in-git) 配置。不要使用明文 `credential.helper=store`。
-
-下面的克隆命令仅对这次操作开启 `credential.useHttpPath`，使支持路径的凭据助手区分不同项目；克隆后将相同设置写入**该 bare 仓库的本地配置**，不修改其他 Git 项目。它只影响凭据匹配，不能代替令牌自身的仓库权限限制。命令中的 `credential.gitHubAuthModes=pat` 供支持此选项的 GCM 使用；助手弹出输入窗口时，选择令牌方式并在本机输入。若使用其他助手，按其提示输入 GitHub 用户名和令牌。
-
-## 3. 蓝区：获取源码、创建分支与配置
-
-以下示例将 skill 放在 `$HOME/green-bridge-data/green-bridge`。请先确认这个目录和下方目标文件不存在；不要覆盖已有安装。两种获取方式选择一种：
-
-**方式一：克隆 skill 源码。**将 `<Skill源码仓库链接>` 替换为你获取本项目的地址。这个地址与第 1 节用于传输任务的私有项目地址不同：
+### macOS 或 Linux
 
 ```bash
-mkdir -p "$HOME/green-bridge-data"
-git clone "<Skill源码仓库链接>" "$HOME/green-bridge-data/green-bridge"
+python3 -m venv .venv
+.venv/bin/python -m pip install -r scripts/requirements_mcp.txt
+.venv/bin/python scripts/setup_bridge.py blue --repo OWNER/REPO --create
 ```
 
-**方式二：解压源码包。**将 `<压缩包路径>` 换成实际路径：
-
-```bash
-mkdir -p "$HOME/green-bridge-data"
-unzip "<压缩包路径>" -d "$HOME/green-bridge-data"
-```
-
-解压后确认 `SKILL.md` 位于 `$HOME/green-bridge-data/green-bridge/`。GitHub 的 `main` 分支源码包通常解压为 `green-bridge-main`；若看到该目录，将它重命名为 `green-bridge`：
-
-```bash
-mv "$HOME/green-bridge-data/green-bridge-main" "$HOME/green-bridge-data/green-bridge"
-```
-
-将 `<Git项目链接>` 替换为第 1 节复制的 HTTPS 地址。首次克隆按本机凭据助手提示完成认证：
-
-```bash
-git -c credential.https://github.com.useHttpPath=true \
-    -c credential.gitHubAuthModes=pat \
-    clone --bare "<Git项目链接>" "$HOME/green-bridge-data/blue-control.git" &&
-git --git-dir "$HOME/green-bridge-data/blue-control.git" \
-    config --local credential.https://github.com.useHttpPath true
-```
-
-确认两个分支**都不存在**；若命令失败，先排查，不能把失败当成不存在。若已有输出，应检查分支用途，不执行下面的创建命令：
-
-```bash
-git --git-dir "$HOME/green-bridge-data/blue-control.git" ls-remote --heads origin \
-  refs/heads/pingpong/requests refs/heads/pingpong/results
-```
-
-首次使用、两个分支均不存在且默认分支已有提交时，创建并推送两个分支：
-
-```bash
-git --git-dir "$HOME/green-bridge-data/blue-control.git" branch pingpong/requests HEAD &&
-git --git-dir "$HOME/green-bridge-data/blue-control.git" branch pingpong/results HEAD &&
-git --git-dir "$HOME/green-bridge-data/blue-control.git" push origin \
-  refs/heads/pingpong/requests:refs/heads/pingpong/requests \
-  refs/heads/pingpong/results:refs/heads/pingpong/results
-```
-
-创建蓝区配置；脚本使用独立的 bare clone 和状态目录，若配置已存在会报错，不会覆盖：
-
-```bash
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-root = Path.home() / "green-bridge-data"
-skill = root / "green-bridge"
-config = json.loads((skill / "assets/blue_config.example.json").read_text(encoding="utf-8"))
-config["git_dir"] = str(root / "blue-control.git")
-config["state_dir"] = str(root / "blue-state")
-target = skill / "local/blue.json"
-target.parent.mkdir(parents=True, exist_ok=True)
-with target.open("x", encoding="utf-8") as output:
-    json.dump(config, output, ensure_ascii=False, indent=2)
-    output.write("\n")
-print("蓝区配置已创建：", target)
-PY
-```
-
-支持 `SKILL.md` 的 AI 工具可按自身安装方式安装目录 `green-bridge`。也可直接让工具读取该目录下的 `SKILL.md`；工具是否支持执行命令由其自身权限决定。安装到另一个目录时，确认该位置的 `local/blue.json` 指向上述 bare clone 和状态目录。蓝区配置只放本机，不包含凭据。
-
-可选地，将 `assets/servers.example.json` 复制为同一 skill 目录下的 `local/servers.json`，填写本机首选 Python、服务器别名和使用规范；已有文件时直接编辑，不覆盖。`preferred_python` 可填包含 `path` 和 `last_verified` 的对象，`green_service` 可记录现有服务部署线索，`server_rules` 填规则列表，`servers` 可按 `alias`、`transport` 和核验时间记录绿区 SSH 别名；`historical_hosts` 只存待核验线索。历史服务器记录仅用于提示，使用时仍需核实连接和身份。该文件留在本机，打包分享时排除整个 `local/` 目录。
-
-### 蓝区为 Windows 时
-
-蓝区是 Windows 时，用下面的 PowerShell 命令代替本节的 macOS/Linux 命令。将两个占位符换成压缩包完整路径和 Git 项目链接；两个分支已存在时会停止。命令仅创建蓝区的独立目录和配置，不覆盖已有文件：
+### Windows PowerShell
 
 ```powershell
-$BridgeHome = Join-Path $env:USERPROFILE 'green-bridge-data'
-$SkillDir = Join-Path $BridgeHome 'green-bridge'
-$BlueGit = Join-Path $BridgeHome 'blue-control.git'
-$BlueConfig = Join-Path $SkillDir 'local\blue.json'
-if ((Test-Path -LiteralPath $SkillDir) -or (Test-Path -LiteralPath $BlueGit)) {
-    throw '蓝区目录已存在，请先检查。'
-}
-New-Item -ItemType Directory -Force $BridgeHome -ErrorAction Stop | Out-Null
-Expand-Archive -LiteralPath '<压缩包完整路径>' -DestinationPath $BridgeHome -ErrorAction Stop
-$GitHubSourceDir = Join-Path $BridgeHome 'green-bridge-main'
-if ((-not (Test-Path -LiteralPath $SkillDir)) -and (Test-Path -LiteralPath $GitHubSourceDir -PathType Container)) {
-    Rename-Item -LiteralPath $GitHubSourceDir -NewName 'green-bridge' -ErrorAction Stop
-}
-if (-not (Test-Path -LiteralPath (Join-Path $SkillDir 'SKILL.md') -PathType Leaf)) {
-    throw '未找到 green-bridge 目录；请检查压缩包顶层目录并更名。'
-}
-git -c credential.https://github.com.useHttpPath=true `
-    -c credential.gitHubAuthModes=pat `
-    clone --bare '<Git项目链接>' $BlueGit
-if ($LASTEXITCODE -ne 0) { throw '克隆失败，请先检查网络和认证。' }
-git --git-dir $BlueGit config --local credential.https://github.com.useHttpPath true
-if ($LASTEXITCODE -ne 0) { throw '仓库凭据配置失败，请先检查。' }
-$Existing = @(git --git-dir $BlueGit ls-remote --heads origin `
-    refs/heads/pingpong/requests refs/heads/pingpong/results)
-if ($LASTEXITCODE -ne 0) { throw '检查分支失败，请先排查。' }
-if ($Existing.Count -gt 0) { throw '目标分支已存在，请先检查。' }
-git --git-dir $BlueGit branch pingpong/requests HEAD
-if ($LASTEXITCODE -ne 0) { throw '创建任务分支失败。' }
-git --git-dir $BlueGit branch pingpong/results HEAD
-if ($LASTEXITCODE -ne 0) { throw '创建结果分支失败。' }
-git --git-dir $BlueGit push origin `
-    refs/heads/pingpong/requests:refs/heads/pingpong/requests `
-    refs/heads/pingpong/results:refs/heads/pingpong/results
-if ($LASTEXITCODE -ne 0) { throw '推送分支失败，请先检查。' }
-$config = Get-Content -Raw -Encoding UTF8 (Join-Path $SkillDir 'assets/blue_config.example.json') |
-    ConvertFrom-Json
-$config.git_dir = $BlueGit
-$config.state_dir = Join-Path $BridgeHome 'blue-state'
-New-Item -ItemType Directory -Force (Join-Path $SkillDir 'local') -ErrorAction Stop | Out-Null
-if (Test-Path -LiteralPath $BlueConfig) { throw '蓝区配置已存在，请先检查。' }
-[System.IO.File]::WriteAllText(
-    $BlueConfig, ($config | ConvertTo-Json -Depth 10),
-    [System.Text.UTF8Encoding]::new($false)
-)
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r scripts\requirements_mcp.txt
+.\.venv\Scripts\python.exe scripts\setup_bridge.py blue --repo OWNER/REPO --create
 ```
 
-后续使用本节同样的技能安装说明；第 6 节另有 Windows 首次测试命令。
+`--create` 从默认分支的同一提交创建 `bridge-api/team/requests` 和 `bridge-api/team/results`。两条分支须同时创建成功，已有分支不会被覆盖。如果分支已创建且均停留在初始提交，可以省略 `--create` 接入。自定义通道时在两端初始化命令后追加相同的 `--channel 名称`。
 
-## 4. 绿区：解压、认证与配置
+### 在客户端添加 MCP 服务
 
-通过允许的方式把相同压缩包交给绿区用户。以下命令在绿区 **Windows PowerShell** 运行，将 `<压缩包完整路径>` 替换为绿区实际路径。如果目标目录已存在，停止并检查；不要覆盖现有服务。
+在客户端中新增名为 `green_bridge` 的本地服务，传输方式选择 `stdio`。以下示例列出启动程序和参数，外层配置格式以客户端为准。将示例路径替换为本机绝对路径。
 
-```powershell
-$BridgeHome = Join-Path $env:USERPROFILE 'green-bridge-data'
-$SkillDir = Join-Path $BridgeHome 'green-bridge'
-$GreenGit = Join-Path $BridgeHome 'green-control.git'
-$GreenConfig = Join-Path $BridgeHome 'green.json'
-if (Test-Path -LiteralPath $SkillDir) { throw '技能目录已存在，请先检查。' }
-New-Item -ItemType Directory -Force $BridgeHome -ErrorAction Stop | Out-Null
-Expand-Archive -LiteralPath '<压缩包完整路径>' -DestinationPath $BridgeHome -ErrorAction Stop
-$GitHubSourceDir = Join-Path $BridgeHome 'green-bridge-main'
-if ((-not (Test-Path -LiteralPath $SkillDir)) -and (Test-Path -LiteralPath $GitHubSourceDir -PathType Container)) {
-    Rename-Item -LiteralPath $GitHubSourceDir -NewName 'green-bridge' -ErrorAction Stop
+```json
+{
+  "command": "/path/to/green-bridge/.venv/bin/python",
+  "args": [
+    "-E", "-s", "-B",
+    "/path/to/green-bridge/scripts/green_bridge_mcp.py",
+    "--config", "/path/to/.green-bridge/blue/blue.json"
+  ]
 }
-if (-not (Test-Path -LiteralPath (Join-Path $SkillDir 'SKILL.md') -PathType Leaf)) {
-    throw '未找到 green-bridge 目录；请检查压缩包顶层目录并更名。'
-}
-New-Item -ItemType Directory -Force (Join-Path $BridgeHome 'work') -ErrorAction Stop | Out-Null
 ```
 
-克隆时将 `<Git项目链接>` 替换为蓝区使用的**同一个** HTTPS 地址，并在绿区凭据提示中输入绿区令牌：
+Windows 使用项目目录下的 `.venv\Scripts\python.exe`。配置文件路径以初始化完成时 `CHANNEL_OK` 后显示的路径为准。启动服务后，检查客户端是否列出 `execute`、`submit`、`submit_batch`、`status` 和 `output`。
+
+### 可选的自动注册
+
+如果使用[安装脚本](../scripts/setup_bridge.py)内置的客户端适配器，可在项目虚拟环境中运行 `python scripts/setup_bridge.py register` 自动注册服务，再用 `python scripts/setup_bridge.py check` 检查注册信息和工具列表。看到 `MCP_OK` 表示检查通过。手动接入其他客户端时跳过这一步。
+
+## 绿区配置
+
+用计划运行接收服务的 Windows 账户打开 PowerShell。首次初始化会检查两条分支是否位于同一基线，并在用户目录生成本机配置。
 
 ```powershell
-git -c credential.https://github.com.useHttpPath=true `
-    -c credential.gitHubAuthModes=pat `
-    clone --bare '<Git项目链接>' $GreenGit
-if ($LASTEXITCODE -ne 0) { throw '克隆失败，请先检查网络和认证。' }
-git --git-dir $GreenGit config --local credential.https://github.com.useHttpPath true
-if ($LASTEXITCODE -ne 0) { throw '仓库凭据配置失败，请先检查。' }
-git --git-dir $GreenGit ls-remote --heads origin `
-    refs/heads/pingpong/requests refs/heads/pingpong/results
-if ($LASTEXITCODE -ne 0) { throw '读取分支失败，请先检查网络和认证。' }
+python scripts\setup_bridge.py green --repo OWNER/REPO
 ```
 
-成功时应看到两个分支。接着创建绿区配置，自动记录当前 Git 和 Python 的绝对路径，并以无 BOM 的 UTF-8 写入 JSON；只使用直接命令时 `adapter_argv` 保持空数组。配置文件已存在时命令会停止：
+看到 `CHANNEL_OK` 后在同一窗口启动接收端。首次验证建议使用前台模式。
 
 ```powershell
-$GitExe = (Get-Command git -CommandType Application | Select-Object -First 1).Source
-$PythonExe = & python -c 'import sys; print(sys.executable)'
-if ($LASTEXITCODE -ne 0 -or -not $PythonExe) {
-    throw '未找到可运行的 Python，请先安装并检查 PATH。'
-}
-$PythonExe = "$PythonExe".Trim()
-if (-not (Test-Path -LiteralPath $PythonExe)) { throw 'Python 路径无效，请先检查。' }
-if (Test-Path -LiteralPath $GreenConfig) { throw '绿区配置已存在，请先检查。' }
-$config = Get-Content -Raw -Encoding UTF8 (Join-Path $SkillDir 'assets/green_config.example.json') |
-    ConvertFrom-Json
-$config.git_dir = $GreenGit
-$config.state_dir = Join-Path $BridgeHome 'green-state'
-$config.git_executable = $GitExe
-[System.IO.File]::WriteAllText(
-    $GreenConfig, ($config | ConvertTo-Json -Depth 10),
-    [System.Text.UTF8Encoding]::new($false)
-)
+$python = python -c "import sys; print(sys.executable)"
+$config = Join-Path $HOME '.green-bridge\green\green.json'
+.\scripts\run_green_service.ps1 -PythonExe $python -ConfigPath $config
 ```
 
-在同一用户下打开新的 PowerShell 窗口，先临时关闭交互提示，再检查认证能否供后台使用。下面只检查读取；实际写权限由后面的首次往返确认：
+当终端或 `$HOME\.green-bridge\green\state\api-team\service.log` 出现 `API_CHANNEL_READY` 后，回到蓝区进行验证。自定义通道时将日志路径中的 `team` 换为实际名称。
+
+### 可选的登录启动
+
+完成首次验证并确认没有在途任务后，用 Ctrl+C 结束前台服务。在同一窗口运行以下命令，为当前账户注册普通权限的登录任务并启动服务。
 
 ```powershell
-$GreenGit = Join-Path $env:USERPROFILE 'green-bridge-data\green-control.git'
-$env:GIT_TERMINAL_PROMPT = '0'
-$env:GCM_INTERACTIVE = 'Never'
-git --git-dir $GreenGit ls-remote --heads origin `
-    refs/heads/pingpong/requests refs/heads/pingpong/results
-```
-
-完成后关闭这个检查窗口。若网络或认证失败，先在绿区本机修复；不要把令牌、代理密码或完整 Git 配置发到聊天。最初部署曾遇到 Git 配置错误和 GitHub 网络超时：应区分配置解析、DNS/代理、连接、认证和仓库权限，不关闭 TLS 证书校验。计划任务运行环境可能与交互终端不同，最终仍要以真实回传验证。
-
-## 5. 绿区：建立基线并启动常驻服务
-
-回到第 4 节的原 PowerShell 窗口。若该电脑已有 Green Bridge 服务，先核对已有计划任务及状态目录，避免重复注册服务。必须先建立基线、启动服务，**之后**再从蓝区提交首次测试。默认 `start_after: "HEAD"` 只接收建立基线之后的新任务；如果先提交任务，再用 HEAD 初始化，该任务会被跳过。
-
-```powershell
-& $PythonExe (Join-Path $SkillDir 'scripts\green_bridge.py') `
-    --config $GreenConfig serve --once
-if ($LASTEXITCODE -ne 0) { throw '基线初始化失败，请先查看错误。' }
-& (Join-Path $SkillDir 'scripts\install_green_task.ps1') `
-    -PythonExe $PythonExe -ConfigPath $GreenConfig
+.\scripts\install_green_task.ps1 -PythonExe $python -ConfigPath $config
 Get-ScheduledTask -TaskName GreenBridge | Select-Object TaskName, State
-Get-Content -Tail 20 (Join-Path $BridgeHome 'green-state\service.log')
 ```
 
-安装脚本为当前用户注册 `GreenBridge` 登录任务并请求启动；同名任务存在时会停止，不会覆盖。注册成功不等于服务实际运行或结果可写。脚本和 Windows 计划任务需要在目标机器验证；如执行策略阻止脚本，按所在组织的方式处理。登录触发只在用户登录后运行，注销或关机期间不保证运行。
+同名计划任务存在时安装程序会停止。再次检查服务日志中的就绪记录。登录任务在用户登录后运行，安装后请保留源码目录和 Python 路径。
 
-示例配置使用普通 Git 轮询，`poll_seconds` 为 60 秒，是每轮处理结束后的等待时间；可在符合平台和组织要求的前提下，根据实测调整。GitHub HTTPS 可在功能验证后按 [服务说明](green_service.md#github-快速检测)评估可选的 API 快速检测。
+## 往返验证
 
-## 6. 蓝区：发送并读取一次只读测试
+在客户端调用 `green_bridge` 的 `execute` 工具，发送一条固定回显指令。将 `cwd` 设为接收端已存在的目录，每次新验证使用新的 `command_id`。
 
-在绿区 PowerShell 运行 `Join-Path $BridgeHome 'work'` 查看工作目录。按允许的方式将该路径告诉蓝区；不要发送凭据。蓝区运行以下命令，输入这个绿区**绝对路径**，生成不读取业务数据的测试请求；JSON 路径由程序转义。若测试请求已存在则停止，不覆盖：
-
-```bash
-printf '绿区工作目录绝对路径：'
-IFS= read -r GREEN_BRIDGE_WORKDIR
-python3 - "$GREEN_BRIDGE_WORKDIR" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-root = Path.home() / "green-bridge-data"
-skill = root / "green-bridge"
-request = json.loads((skill / "assets/command.example.json").read_text(encoding="utf-8"))
-request["command"]["cwd"] = sys.argv[1].strip()
-if not request["command"]["cwd"]:
-    raise SystemExit("绿区工作目录不能为空。")
-target = root / "hello.json"
-with target.open("x", encoding="utf-8") as output:
-    json.dump(request, output, ensure_ascii=False, indent=2)
-    output.write("\n")
-print("测试请求已创建：", target)
-PY
+```json
+{
+  "task_id": "bridge-check",
+  "command_id": "echo-01",
+  "description": "验证通信链路",
+  "cwd": "C:\\Windows",
+  "script": "Write-Output 'GREEN_BRIDGE_OK'"
+}
 ```
 
-提交后查询同一个指令，直到出现最终状态；`not_found` 只表示结果尚未可见，不代表没有执行，**不要换 ID 重发**：
+确认 `state` 为 `completed`、`exit_code` 为 `0`、`output_complete` 与两条输出流的 `verified` 均为 `true`，且标准输出为 `GREEN_BRIDGE_OK`。将 `receiver_version` 与蓝区的 `python scripts/setup_bridge.py --version` 输出对照。若等待超时，使用原任务 ID 和指令 ID 调用 `status`，设置 `include_output=true` 继续查询。
 
-```bash
-python3 "$HOME/green-bridge-data/green-bridge/scripts/green_bridge.py" \
-  --config "$HOME/green-bridge-data/green-bridge/local/blue.json" \
-  submit "$HOME/green-bridge-data/hello.json" --task first-check --fast
+使用自动注册方式时，也可以在项目虚拟环境中执行 `python scripts/setup_bridge.py verify`。看到 `ROUND_TRIP_OK` 和版本号表示验证通过。超时后用 `verify --resume 指令ID` 查询原指令。
 
-python3 "$HOME/green-bridge-data/green-bridge/scripts/green_bridge.py" \
-  --config "$HOME/green-bridge-data/green-bridge/local/blue.json" \
-  status hello-01 --task first-check
-```
+## 配置与运行
 
-确认状态为 `completed`、退出码为 0 后，再下载并校验原始输出。输出目标须事先不存在；打开文件应看到 `PINGPONG_OK`：
+默认数据目录可以通过全局参数 `--home` 指定，例如 `python scripts/setup_bridge.py --home /path/to/data blue --repo OWNER/REPO --create`。同一端的初始化、注册与验证须使用相同的数据目录。修改绿区数据目录后同步调整启动命令中的配置路径。
 
-```bash
-python3 "$HOME/green-bridge-data/green-bridge/scripts/green_bridge.py" \
-  --config "$HOME/green-bridge-data/green-bridge/local/blue.json" \
-  output hello-01 --task first-check --stream stdout \
-  --output "$HOME/green-bridge-data/hello-output.txt"
-cat "$HOME/green-bridge-data/hello-output.txt"
-```
+| 文件或目录 | 用途 |
+| --- | --- |
+| `blue.json` 或 `green.json` | 本机路径、Git 远端与协议版本 |
+| `blue.api.json` 或 `green.api.json` | 仓库名称、通道名和基线提交 |
+| `control.git/` | 独立的裸仓库，用于 Git 回退 |
+| `state/api-team/` | 任务记录、查询进度、日志和结果快照 |
 
-### 蓝区为 Windows 时
+多个蓝区会话共用同一套配置。一个通道只运行一个绿区接收实例。迁移或升级前等待任务和回传结束，保留完整数据目录。两端均可通过 `python scripts/setup_bridge.py --version` 查询本机版本。
 
-蓝区 Windows 在 PowerShell 中运行下列命令，输入绿区工作目录的绝对路径。等待状态为 `completed`、退出码为 0 后，才运行最后一段下载输出的命令；如果配置或测试文件已存在，先检查，不覆盖。
+## 故障排查
 
-```powershell
-$BridgeHome = Join-Path $env:USERPROFILE 'green-bridge-data'
-$SkillDir = Join-Path $BridgeHome 'green-bridge'
-$BlueConfig = Join-Path $SkillDir 'local\blue.json'
-$Request = Join-Path $BridgeHome 'hello.json'
-if (Test-Path -LiteralPath $Request) { throw '测试请求已存在，请先检查。' }
-$requestData = Get-Content -Raw -Encoding UTF8 (Join-Path $SkillDir 'assets/command.example.json') |
-    ConvertFrom-Json
-$requestData.command.cwd = Read-Host '绿区工作目录绝对路径'
-if (-not $requestData.command.cwd) { throw '绿区工作目录不能为空。' }
-[System.IO.File]::WriteAllText(
-    $Request, ($requestData | ConvertTo-Json -Depth 10),
-    [System.Text.UTF8Encoding]::new($false)
-)
-& python (Join-Path $SkillDir 'scripts\green_bridge.py') --config $BlueConfig `
-    submit $Request --task first-check --fast
-if ($LASTEXITCODE -ne 0) { throw '提交结果不明或失败，请先检查原任务 ID。' }
-& python (Join-Path $SkillDir 'scripts\green_bridge.py') --config $BlueConfig `
-    status hello-01 --task first-check
-```
+| 现象 | 检查方法 |
+| --- | --- |
+| 初始化无法获取凭据 | 核对仓库名称、当前账户的凭据助手和仓库访问权限。检查默认分支是否已有提交。 |
+| 提示分支已存在 | 核对仓库和通道。空通道接入时省略 `--create`，已在使用的通道应恢复原配置和状态目录。 |
+| 客户端找不到工具 | 检查 `green_bridge` 是否启用，核对虚拟环境的解释器、服务脚本和 `--config` 的绝对路径，刷新工具列表。 |
+| 接收端未就绪 | 先以前台方式运行，检查通道名、分支基线、凭据和 `service.log`。 |
+| 提交后仍在等待 | 使用原 ID 查询 `status`。检查绿区是否在线，以及结果分支的写入权限。 |
+| 版本不一致 | 核对两端 `--version` 和实际运行路径，切换至同一发行包，重启相应服务后重新验证。 |
+| API 限流 | 已确认的私有通道可自动使用 Git。首次接入尚未确认仓库可见性时，等限流解除后重试。 |
 
-```powershell
-& python (Join-Path $SkillDir 'scripts\green_bridge.py') --config $BlueConfig `
-    output hello-01 --task first-check --stream stdout `
-    --output (Join-Path $BridgeHome 'hello-output.txt')
-if ($LASTEXITCODE -ne 0) { throw '读取输出失败，请先检查任务状态。' }
-Get-Content (Join-Path $BridgeHome 'hello-output.txt')
-```
-
-这一步同时验证了蓝区派单、绿区执行和结果回传。若状态为 `unknown`、超时或长时间没有结果，先检查计划任务、日志和绿区实际进程；不得自动重跑已启动任务或换 ID 避免去重。相同任务 ID 和指令 ID 只能用于相同内容重试。
-
-## 7. 后续使用
-
-- 同一个工作目标使用稳定的任务 ID，每条指令使用唯一的指令 ID。独立命令可并发；有依赖的步骤按顺序执行。
-- 原始 stdout、stderr 和退出码保存在传输项目中，不自动脱敏；派单前确认允许回传的内容。
-- CodeAgent 适配器是可选功能，依赖具体 CLI、工作目录和服务账户；按 [服务说明](green_service.md)单独验证。
-- 首次往返成功后，GitHub HTTPS 仓库可按 [服务说明](green_service.md#github-快速检测)选择快速检查、后台同步和 API 提交；示例配置中的 API 和后台选项默认关闭。其他 Git 服务器先使用普通 Git 同步，并按实际环境验证。
-- 首次测试完成后，可把自己的 Git 项目链接和蓝区配置位置提供给 AI 工具，并要求其使用 `green-bridge`；不要提供令牌或私钥。
+更多接口和状态说明见[运行参考](green_service.md)。

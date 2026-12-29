@@ -113,7 +113,8 @@ class GreenBridgeTests(unittest.TestCase):
 
     def test_windows_service_stderr_uses_readable_utf8(self) -> None:
         program = ("import sys; from scripts import green_bridge as b; "
-                   "b.sys.platform='win32'; b.load_settings=lambda path: None; "
+                   "from types import SimpleNamespace; b.sys.platform='win32'; "
+                   "b.load_settings=lambda path: SimpleNamespace(api_only=False); "
                    "b.serve=lambda settings, once: b.LOGGER.log(b.TASK_LOG_LEVEL, '中文任务'); "
                    "raise SystemExit(b.main())")
         environment = os.environ.copy()

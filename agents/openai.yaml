@@ -1,4 +1,10 @@
 interface:
   display_name: "Green Bridge"
-  short_description: "通过 Git 派单、回传原始结果并判读的蓝绿跨区协作流程"
-  default_prompt: "使用 $green-bridge 完成当前蓝区协作任务，按本轮授权范围推进到可核对的交接结果。"
+  short_description: "在绿区执行命令、派发跨区任务，跟踪进度并校验原始输出"
+  default_prompt: "使用 $green-bridge 处理这项绿区任务，按我的要求核对结果。"
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "green_bridge"
+      description: "Green Bridge 绿区命令与结果"
+      transport: "stdio"

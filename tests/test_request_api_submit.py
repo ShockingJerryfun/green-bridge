@@ -8,7 +8,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from scripts import green_bridge as bridge
-from tests.support_request_api import LocalRequestTransport
 from tests.test_green_bridge import git
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -167,6 +166,10 @@ class RequestApiSubmitTests(unittest.TestCase):
         env["PINGPONG_REQUEST_API_UNAVAILABLE"] = "1"
         self.submit(self.request("fallback"), env=env)
         self.assertEqual([item["id"] for item in self.group()["commands"]], ["fallback"])
+        calls = self.root / "next-client"
+        self.submit(self.request("independent"), env={**os.environ, "PINGPONG_REQUEST_API_CALLS": str(calls)})
+        self.assertEqual(calls.read_bytes(), b"X")
+        self.assertEqual([item["id"] for item in self.group()["commands"]], ["fallback", "independent"])
 
     def test_api_submit_is_opt_in_and_requires_a_boolean(self) -> None:
         config = json.loads(self.config.read_text(encoding="utf-8"))

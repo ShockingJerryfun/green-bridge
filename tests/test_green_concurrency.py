@@ -59,7 +59,8 @@ class GreenConcurrencyTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         if self.process is not None and self.process.poll() is None:
-            self.process.terminate()
+            # Let the receiver join its Git workers before deleting their temporary refs.
+            self.process.send_signal(signal.SIGINT if os.name == "posix" else signal.SIGTERM)
             self.process.wait(timeout=10)
         self.temporary.cleanup()
 

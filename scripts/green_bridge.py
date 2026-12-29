@@ -33,11 +33,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
 
 LOGGER = logging.getLogger("green_bridge")
 TASK_LOG_LEVEL = logging.INFO + 1
 logging.addLevelName(TASK_LOG_LEVEL, "任务")
+VERSION = "1.7.0"
+API_PROTOCOL = 3
 IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
 REMOTE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 COMMIT_ID = re.compile(r"^[0-9a-fA-F]{7,64}$")
@@ -122,6 +124,7 @@ class GitOperationError(BridgeError):
 
     def __init__(self, operation: str, kind: str) -> None:
         super().__init__("Git %s failed (%s)" % (operation, kind))
+        self.operation = operation
         self.kind = kind
 
 
@@ -161,6 +164,9 @@ class Settings:
     api_results: bool
     gcm_skip_store: bool
     api_submit: bool = False
+    transport_url: Optional[str] = None
+    fetch_timeout_seconds: int = 60
+    api_only: bool = False
 
 
 def timestamp() -> str:
@@ -223,6 +229,12 @@ def load_settings(path: Path) -> Settings:
     except OSError as exc:
         raise BridgeError("cannot read configuration") from exc
     config = parse_json(data, "configuration")
+    api_only = "channel_protocol" in config
+    if api_only:
+        if type(config["channel_protocol"]) is not int or config["channel_protocol"] != API_PROTOCOL:
+            raise BridgeError("unsupported API channel protocol")
+        if not path.with_suffix(".api.json").is_file():
+            raise BridgeError("API profile missing beside configuration")
     git_dir = absolute_path(config.get("git_dir"), "git_dir")
     state_dir = absolute_path(config.get("state_dir"), "state_dir")
     if git_dir == state_dir or git_dir in state_dir.parents or state_dir in git_dir.parents:
@@ -292,7 +304,8 @@ def load_settings(path: Path) -> Settings:
     return Settings(git_dir, state_dir, git_executable, git_config_global, powershell, remote, requests_branch, results_branch, tuple(adapter),
                     poll, default_timeout, max_timeout, start_after, author_name, author_email,
                     watch_mode, reconcile, result_confirmation, concurrent_tasks,
-                    command_workers, publish_workers, background_sync, api_results, gcm_skip_store, api_submit)
+                    command_workers, publish_workers, background_sync, api_results, gcm_skip_store, api_submit,
+                    config.get("transport_url"), api_only=api_only)
 
 
 def validate_identifier(value: object, name: str) -> str:
@@ -439,9 +452,10 @@ class GitTransport:
             command.extend(["-c", "credential.helper=", "-c", "credential.helper=" + GCM_NO_STORE_HELPER])
         command.extend(["--git-dir", str(self.settings.git_dir), *arguments])
         environment = self.environment(env)
+        timeout = self.settings.fetch_timeout_seconds if arguments[0] == "fetch" else 60
         try:
             process = subprocess.run(command, input=data, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=environment, timeout=60, check=False)
+                                     stderr=subprocess.PIPE, env=environment, timeout=timeout, check=False)
         except subprocess.TimeoutExpired as exc:
             raise GitOperationError(arguments[0], "timeout") from exc
         except OSError as exc:
@@ -1048,6 +1062,14 @@ def api_rate_limit_seconds(response: http.client.HTTPResponse) -> Optional[int]:
     return max(60, seconds)
 
 
+def check_graphql_limit(payload: Dict[str, Any]) -> None:
+    """Some GraphQL rate limits arrive as errors in a successful HTTP response."""
+    errors = payload.get("errors")
+    if isinstance(errors, list) and any(isinstance(item, dict) and item.get("type") == "RATE_LIMITED"
+                                        for item in errors):
+        raise ApiRateLimit(60)
+
+
 class GitHubAtomicTransport:
     """Publish a bounded file with an exact expected branch head."""
 
@@ -1093,6 +1115,7 @@ class GitHubAtomicTransport:
             payload = parse_json(raw, "atomic API response")
         except BridgeError as exc:
             raise ApiPublicationError("atomic API response is invalid") from exc
+        check_graphql_limit(payload)
         data = payload.get("data")
         created = data.get("createCommitOnBranch") if isinstance(data, dict) else None
         value = created.get("commit") if isinstance(created, dict) else None
@@ -1117,9 +1140,40 @@ class GitHubRequestTransport(GitHubAtomicTransport):
         if not known_heads or any(len(value) not in (40, 64) or not COMMIT_ID.fullmatch(value)
                                   for value in known_heads):
             raise ApiPublicationError("request history requires full known commit IDs")
+        return self._snapshot(branch, GROUP_REQUEST_PREFIX, group_id, known_heads)
+
+    def result_snapshot(self, branch: str, group_id: str) -> Tuple[str, Optional[bytes]]:
+        """Read the result file and its containing commit together, without touching any Git refs."""
+        return self._snapshot(branch, GROUP_RESULT_PREFIX, group_id, ())
+
+    def _read_snapshot(self, body: bytes, headers: Dict[str, str]) -> bytes:
+        # Only a read can be repeated on a stale keep-alive connection. Never replay a mutation here.
+        for attempt in range(2):
+            try:
+                self.connection.request("POST", "/graphql", body=body, headers=headers)
+                response = self.connection.getresponse()
+                raw = response.read(MAX_AGENT_RESPONSE_BYTES + 1)
+                break
+            except (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected) as exc:
+                self.connection.close()
+                if attempt:
+                    raise ApiPublicationError("API snapshot connection closed") from exc
+            except (OSError, http.client.HTTPException) as exc:
+                self.connection.close()
+                raise ApiPublicationError("API snapshot could not be read") from exc
+        retry_seconds = api_rate_limit_seconds(response)
+        if retry_seconds is not None:
+            raise ApiRateLimit(retry_seconds)
+        if response.status != 200 or len(raw) > MAX_AGENT_RESPONSE_BYTES:
+            self.connection.close()
+            raise ApiPublicationError("API snapshot is unavailable")
+        return raw
+
+    def _snapshot(self, branch: str, prefix: str, group_id: str,
+                  known_heads: Sequence[str]) -> Tuple[str, Optional[bytes]]:
         owner, repository = self.repository.split("/", 1)
         variables = {"owner": owner, "repo": repository, "ref": "refs/heads/" + branch,
-                     "path": GROUP_REQUEST_PREFIX + validate_identifier(group_id, "task ID") + ".json"}
+                     "path": prefix + validate_identifier(group_id, "task ID") + ".json"}
         definitions = ["$owner:String!", "$repo:String!", "$ref:String!", "$path:String!"]
         comparisons = []
         for index, commit in enumerate(known_heads):
@@ -1133,21 +1187,12 @@ class GitHubRequestTransport(GitHubAtomicTransport):
         body = json.dumps({"query": query, "variables": variables}, separators=(",", ":")).encode("utf-8")
         headers = {"Authorization": self.watcher.authorization, "Accept": "application/vnd.github+json",
                    "Content-Type": "application/json", "User-Agent": "blue-green-pingpong"}
-        try:
-            self.connection.request("POST", "/graphql", body=body, headers=headers)
-            response = self.connection.getresponse()
-            raw = response.read(MAX_AGENT_RESPONSE_BYTES + 1)
-        except (OSError, http.client.HTTPException) as exc:
-            raise ApiPublicationError("request API snapshot could not be read") from exc
-        retry_seconds = api_rate_limit_seconds(response)
-        if retry_seconds is not None:
-            raise ApiRateLimit(retry_seconds)
-        if response.status != 200 or len(raw) > MAX_AGENT_RESPONSE_BYTES:
-            raise ApiPublicationError("request API snapshot is unavailable")
+        raw = self._read_snapshot(body, headers)
         try:
             payload = parse_json(raw, "request API snapshot")
         except BridgeError as exc:
             raise ApiPublicationError("request API snapshot is invalid") from exc
+        check_graphql_limit(payload)
         data = payload.get("data")
         repository_data = data.get("repository") if isinstance(data, dict) else None
         ref = repository_data.get("ref") if isinstance(repository_data, dict) else None
@@ -1324,17 +1369,19 @@ def checked_request_base(git: GitTransport, settings: Settings, cache_ref: str,
 
 
 def submit_group_fast(git: ConcurrentGitTransport, settings: Settings, cache_ref: str,
-                      group_id: str, requests: Sequence[Dict[str, Any]]) -> Tuple[str, bool]:
-    """Use exact-head API updates, with history-checked Git recovery on uncertainty."""
+                      group_id: str, requests: Sequence[Dict[str, Any]], *,
+                      client: Optional[GitHubRequestTransport] = None) -> Tuple[str, bool]:
+    """Recover through Git on uncertainty. Only server limits apply to other clients."""
     group_id = validate_identifier(group_id, "task ID")
     state = ClientRequestHeads(settings, git)
     known = known_request_heads(git, cache_ref, state)
     api: Optional[GitHubRequestTransport] = None
     if known and len(known) <= 8 and state.api_ready() and not state.is_oversized(group_id):
         try:
-            api = GitHubRequestTransport(git, settings)
+            api = client if client is not None else GitHubRequestTransport(git, settings)
+        except ApiRateLimit as exc:
+            state.defer_api(exc.retry_seconds)
         except BridgeError as exc:
-            state.defer_api(60)
             LOGGER.info("Request API unavailable; using Git: %s", type(exc).__name__)
     if api is not None:
         try:
@@ -1349,7 +1396,6 @@ def submit_group_fast(git: ConcurrentGitTransport, settings: Settings, cache_ref
                     LOGGER.info("Request API is rate limited; using Git")
                     break
                 except ApiPublicationError as exc:
-                    state.defer_api(60)
                     LOGGER.info("Request API snapshot unavailable; using Git: %s", type(exc).__name__)
                     break
                 state.record(head, known)
@@ -1374,13 +1420,13 @@ def submit_group_fast(git: ConcurrentGitTransport, settings: Settings, cache_ref
                     LOGGER.info("Request API is rate limited; using Git")
                     break
                 except ApiPublicationError as exc:
-                    state.defer_api(60)
                     LOGGER.info("Request API outcome needs Git verification: %s", type(exc).__name__)
                     break
                 state.record(commit)
                 return commit, True
         finally:
-            api.close()
+            if api is not client:
+                api.close()
     base = checked_request_base(git, settings, cache_ref, state)
     commit = git.append_group_requests(group_id, requests, base_hint=base, confirm_remote=False)
     state.record(commit)
@@ -1578,6 +1624,13 @@ def ingest_requests(connection: sqlite3.Connection, git: GitTransport, settings:
         commits = git.run(["rev-list", "--reverse", "--first-parent", oldest + ".." + head]).splitlines()
         order = {commit.decode("ascii"): index for index, commit in enumerate(commits)}
         changes.sort(key=lambda change: order[change[0]])
+    register_requests(connection, head, changes)
+
+
+def register_requests(connection: sqlite3.Connection, head: str,
+                      changes: Sequence[Tuple[str, str, bytes, Optional[str]]],
+                      already_seen: Sequence[str] = ()) -> None:
+    """Record a validated, ordered range and its checkpoint in the same transaction."""
     received = []
     with connection:
         for commit, command_id, data, group_id in changes:
@@ -1600,6 +1653,9 @@ def ingest_requests(connection: sqlite3.Connection, git: GitTransport, settings:
                 request = {"version": 1, "id": command_id, "action": "invalid"}
                 error = str(exc)
             state = "failed" if error else "queued"
+            if task_id in already_seen:
+                state = "needs_input"
+                error = "ID already registered in the legacy worker; execution withheld."
             received_at = timestamp()
             initial = {"version": 1, "id": command_id, "request_commit": commit,
                        "request_sha256": digest, "action": request.get("action"),
@@ -2835,6 +2891,12 @@ def submit(settings: Settings, request_path: Path, fast: bool = False,
         data = request_path.read_bytes()
     except OSError as exc:
         raise BridgeError("cannot read request file") from exc
+    return submit_bytes(settings, data, fast, group_id)
+
+
+def submit_bytes(settings: Settings, data: bytes, fast: bool = False,
+                 group_id: Optional[str] = None, *,
+                 client: Optional[GitHubRequestTransport] = None) -> Dict[str, str]:
     request = validate_request(data)
     if fast and (request["action"] != "command.execute" or request["command"].get("report_running", True)):
         raise BridgeError("fast submit requires a direct command with report_running false")
@@ -2843,7 +2905,7 @@ def submit(settings: Settings, request_path: Path, fast: bool = False,
     cache_ref = request_cache_ref(git, settings)
     used_api = False
     if settings.api_submit and fast and group_id is not None:
-        commit, used_api = submit_group_fast(git, settings, cache_ref, group_id, [request])
+        commit, used_api = submit_group_fast(git, settings, cache_ref, group_id, [request], client=client)
     else:
         state = ClientRequestHeads(settings, git) if settings.api_submit else None
         base = (checked_request_base(git, settings, cache_ref, state) if state is not None else
@@ -2872,6 +2934,11 @@ def submit_batch(settings: Settings, request_path: Path, group_id: str, fast: bo
         data = request_path.read_bytes()
     except OSError as exc:
         raise BridgeError("cannot read request batch") from exc
+    return submit_batch_bytes(settings, data, group_id, fast)
+
+
+def submit_batch_bytes(settings: Settings, data: bytes, group_id: str, fast: bool = False, *,
+                       client: Optional[GitHubRequestTransport] = None) -> Dict[str, Any]:
     if len(data) > MAX_GROUP_BYTES:
         raise BridgeError("request batch exceeds size limit")
     batch = parse_json(data, "request batch")
@@ -2886,7 +2953,7 @@ def submit_batch(settings: Settings, request_path: Path, group_id: str, fast: bo
     cache_ref = request_cache_ref(git, settings)
     used_api = False
     if settings.api_submit and fast:
-        commit, used_api = submit_group_fast(git, settings, cache_ref, group_id, requests)
+        commit, used_api = submit_group_fast(git, settings, cache_ref, group_id, requests, client=client)
     else:
         state = ClientRequestHeads(settings, git) if settings.api_submit else None
         base = (checked_request_base(git, settings, cache_ref, state) if state is not None else
@@ -2910,6 +2977,11 @@ def read_result(git: GitTransport, head: str, task_id: str, group_id: Optional[s
         return parse_json(data, "result") if data is not None else None
     group_id = validate_identifier(group_id, "task ID")
     data = git.blob(head, GROUP_RESULT_PREFIX + group_id + ".json", MAX_GROUP_BYTES)
+    return parse_group_result(data, group_id, task_id)
+
+
+def parse_group_result(data: Optional[bytes], group_id: str, task_id: str) -> Optional[Dict[str, Any]]:
+    """Decode the same result envelope for Git and API reads."""
     if data is None:
         return None
     group = parse_json(data, "task result file")
@@ -2932,6 +3004,33 @@ def status(settings: Settings, task_id: str, group_id: Optional[str] = None) -> 
     return result
 
 
+def write_verified_output(git: GitTransport, head: str, output_id: str, stream: str,
+                          info: Dict[str, Any], output: BinaryIO) -> None:
+    """Use the destination only after the entire stream has passed verification."""
+    parts = info.get("parts")
+    if not isinstance(parts, list):
+        raise BridgeError("command output manifest is invalid")
+    digest = hashlib.sha256()
+    size = 0
+    if info.get("inline_base64") is not None:
+        data = decode_inline_output(info)
+        output.write(data)
+        digest.update(data)
+        size += len(data)
+    for index, part in enumerate(parts):
+        expected_path = OUTPUT_PREFIX + output_id + "/" + stream + ".%06d" % index
+        if not isinstance(part, dict) or part.get("path") != expected_path:
+            raise BridgeError("command output manifest has an invalid path")
+        chunk = git.blob(head, expected_path, COMMAND_CHUNK_BYTES)
+        if chunk is None or len(chunk) != part.get("size") or hashlib.sha256(chunk).hexdigest() != part.get("sha256"):
+            raise BridgeError("command output part failed verification")
+        output.write(chunk)
+        digest.update(chunk)
+        size += len(chunk)
+    if type(info.get("size")) is not int or size != info["size"] or digest.hexdigest() != info.get("sha256"):
+        raise BridgeError("command output failed verification")
+
+
 def download_command_output(settings: Settings, task_id: str, stream: str, destination: Path,
                             results_commit: Optional[str] = None,
                             group_id: Optional[str] = None) -> Dict[str, Any]:
@@ -2945,40 +3044,19 @@ def download_command_output(settings: Settings, task_id: str, stream: str, desti
     if not isinstance(command_result, dict) or not isinstance(command_result.get(stream), dict):
         raise BridgeError("result does not contain command output")
     info = command_result[stream]
-    parts = info.get("parts")
-    if not isinstance(parts, list):
-        raise BridgeError("command output manifest is invalid")
     output_id = group_job_id(group_id, task_id) if group_id is not None else task_id
-    digest = hashlib.sha256()
-    size = 0
     try:
         output = destination.open("xb")
     except FileExistsError as exc:
         raise BridgeError("output destination already exists") from exc
     try:
         with output:
-            if info.get("inline_base64") is not None:
-                data = decode_inline_output(info)
-                output.write(data)
-                digest.update(data)
-                size += len(data)
-            for index, part in enumerate(parts):
-                expected_path = OUTPUT_PREFIX + output_id + "/" + stream + ".%06d" % index
-                if not isinstance(part, dict) or part.get("path") != expected_path:
-                    raise BridgeError("command output manifest has an invalid path")
-                chunk = git.blob(head, expected_path, COMMAND_CHUNK_BYTES)
-                if chunk is None or len(chunk) != part.get("size") or hashlib.sha256(chunk).hexdigest() != part.get("sha256"):
-                    raise BridgeError("command output part failed verification")
-                output.write(chunk)
-                digest.update(chunk)
-                size += len(chunk)
-        if size != info.get("size") or digest.hexdigest() != info.get("sha256"):
-            raise BridgeError("command output failed verification")
+            write_verified_output(git, head, output_id, stream, info, output)
     except (BridgeError, OSError):
         destination.unlink(missing_ok=True)
         raise
-    return {"id": task_id, "stream": stream, "output": str(destination), "size": size,
-            "sha256": digest.hexdigest(), "results_branch_commit": head}
+    return {"id": task_id, "stream": stream, "output": str(destination), "size": info["size"],
+            "sha256": info["sha256"], "results_branch_commit": head}
 
 
 def main() -> int:
@@ -3017,6 +3095,8 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         settings = load_settings(Path(args.config))
+        if settings.api_only:
+            raise BridgeError("this configuration is reserved for the API receiver and MCP")
         if args.command == "serve":
             serve(settings, args.once)
         elif args.command == "submit":

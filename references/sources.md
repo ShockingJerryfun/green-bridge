@@ -1,5 +1,5 @@
-# 来源与许可
+# 项目来源
 
-本项目基于 `ai-innovation-engineering-skills` 的 `skills/blue-green-pingpong`，参考提交 `cf2b689d749cd8690410c47d388dfe12df12fb32`。上游技能声明 Apache-2.0 许可；本项目保留该声明与 [许可证](../LICENSE)。
+Green Bridge 基于 ai-innovation-engineering 的 `ai-innovation-engineering-skills` 中的 `skills/blue-green-pingpong`，由本项目维护 MCP 接口、通信通道和 Windows 接收服务。
 
-自动接收、直接命令、任务聚合和并发回传是此版本的扩展。各环境的部署状态以实际验证结果为准。
+本项目采用 [Apache License 2.0](../LICENSE)。
